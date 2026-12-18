@@ -1,8 +1,5 @@
 # Shared dependency definitions — single source of truth for build and dev inputs.
 { pkgs }:
-let
-  inherit (pkgs) lib;
-in
 {
   nativeBuildInputs = with pkgs; [
     pkg-config
@@ -12,27 +9,24 @@ in
     protobuf
   ];
 
-  buildInputs =
+  # On Darwin the stdenv already carries the macOS SDK (`apple-sdk`), which
+  # provides Security, SystemConfiguration, CoreFoundation and Metal; the
+  # old per-framework `darwin.apple_sdk.frameworks` stubs are gone.
+  buildInputs = with pkgs; [
+    openssl
+  ];
+
+  devTools =
     with pkgs;
     [
-      openssl
+      cargo
+      rustc
+      rustfmt
+      clippy
+      rust-analyzer
+      nixfmt
     ]
-    ++ lib.optionals stdenv.hostPlatform.isDarwin (
-      with darwin.apple_sdk.frameworks;
-      [
-        Security
-        SystemConfiguration
-        CoreFoundation
-      ]
-    );
-
-  devTools = with pkgs; [
-    cargo
-    rustc
-    rustfmt
-    clippy
-    rust-analyzer
-    jp2a
-    nixfmt
-  ];
+    # jp2a is marked broken on Darwin, and nix develop refuses to evaluate a
+    # broken package; leave it out wherever it is unavailable.
+    ++ lib.optional jp2a.meta.available jp2a;
 }

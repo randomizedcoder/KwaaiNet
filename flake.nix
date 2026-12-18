@@ -57,6 +57,21 @@
           # /usr/lib/x86_64-linux-gnu on Debian/Ubuntu. See crane.nix.
           cudaDriverLibPath = "/usr/lib64";
         };
+        # Apple Silicon: build with MLX (Metal inference), as the release
+        # binaries do. Needs Xcode with the Metal Toolchain on the build host
+        # and sandbox = false; see mlxFeature in crane.nix. Checks stay on
+        # the plain build so `nix flake check` works without Xcode.
+        withMlx = system == "aarch64-darwin";
+        cranePkgsMlx = import ./distrib/nix/crane.nix {
+          inherit
+            craneLib
+            protoRs
+            packages
+            pkgs
+            ;
+          inherit (pkgs) lib makeWrapper;
+          mlxFeature = true;
+        };
         containers = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
           import ./distrib/nix/containers.nix {
             inherit pkgs;
@@ -157,6 +172,14 @@
             cargoArtifacts
             ;
           inherit protoRs;
+        }
+        // lib.optionalAttrs withMlx {
+          default = cranePkgsMlx.kwaainet;
+          kwaainet = cranePkgsMlx.kwaainet;
+          cargoArtifacts = cranePkgsMlx.cargoArtifacts;
+          kwaainet-no-mlx = cranePkgs.kwaainet;
+          # Runs MLX on this Mac's GPU; needs Xcode, so not in `checks`.
+          kwaainet-mlx-test = cranePkgsMlx.mlxTest;
         }
         # Only the tested target: aarch64 (e.g. Jetson) needs a different
         # driver path and compute capability.

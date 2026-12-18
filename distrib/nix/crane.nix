@@ -31,11 +31,23 @@
   # scale with core count — on a 72-core host that ran the machine out of
   # memory.
   cudaBuildThreads ? 8,
+  # Build kwaainet with `--features mlx` (Apple Silicon only): MLX's Metal
+  # kernels are compiled by Xcode's `metal`, which no Nix package provides,
+  # so this needs Xcode plus its Metal Toolchain on the build host
+  # (`xcodebuild -downloadComponent MetalToolchain`) and a build that can
+  # reach it (sandbox = false, the macOS default). See mlxToolchain below.
+  mlxFeature ? false,
 }:
 
 assert lib.assertMsg (
   cudaFeature -> cudaDriverLibPath != null
 ) "crane.nix: cudaFeature requires cudaDriverLibPath (the host's NVIDIA driver library directory)";
+
+# Each sets its own preBuild in commonArgs, and `//` would silently keep
+# only one; MLX is Apple Silicon only and CUDA is Linux only anyway.
+assert lib.assertMsg (
+  !(cudaFeature && mlxFeature)
+) "crane.nix: cudaFeature and mlxFeature are mutually exclusive";
 
 let
   # Read version from Cargo.toml so it stays in sync automatically.
@@ -180,13 +192,128 @@ let
     sha256 = "sha256-cSWVzyuDC8EidTAZzHbVz0jUNK4zx5AAwfUV6lUXTXs=";
   };
 
+  # mlx-sys builds mlx-c with CMake, which FetchContent-downloads MLX and its
+  # dependencies at configure time; the build has no network. Pin them here
+  # (versions from mlx-c's and MLX v0.32.2's CMakeLists; bump with mlx-sys).
+  mlxSources = {
+    mlx = pkgs.fetchFromGitHub {
+      owner = "ml-explore";
+      repo = "mlx";
+      rev = "v0.32.2";
+      hash = "sha256-pAQZ1RJq9Mb66qXMdZUt3znNKY+bhpxYckY708i0CmY=";
+    };
+    metal_cpp = pkgs.fetchzip {
+      url = "https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip";
+      hash = "sha256-7n2eI2lw/S+Us6l7YPAATKwcIbRRpaQ8VmES7S8ZjY8=";
+    };
+    json = pkgs.fetchzip {
+      url = "https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz";
+      hash = "sha256-cnGfiVhXzqfj5Fay823wntWcTnbh8r2SefDLslb1Dh0=";
+    };
+    fmt = pkgs.fetchFromGitHub {
+      owner = "fmtlib";
+      repo = "fmt";
+      rev = "12.1.0";
+      hash = "sha256-ZmI1Dv0ZabPlxa02OpERI47jp7zFfjpeWCy1WyuPYZ0=";
+    };
+    gguflib = pkgs.fetchFromGitHub {
+      owner = "antirez";
+      repo = "gguf-tools";
+      rev = "8fa6eb65236618e28fd7710a0fba565f7faa1848";
+      hash = "sha256-15FvyPOFqTOr5vdWQoPnZz+mYH919++EtghjozDlnSA=";
+    };
+  };
+
+  # The CMake toolchain file cmake-rs hands every aarch64-apple-darwin CMake
+  # build (CMAKE_TOOLCHAIN_FILE_<target>; in practice only mlx-sys's).
+  # Replaces core/cmake/mlx-macos14.cmake, which the source filter drops and
+  # whose path pattern does not match crane's vendored crate paths.
+  #   - MLX refuses a deployment target below macOS 14; the rest of the
+  #     binary keeps rustc's default.
+  #   - Copy each pinned source to the `_deps/<name>-src` FetchContent would
+  #     have created (mlx-sys publishes mlx-src and metal_cpp-src as include
+  #     paths to its dependents) and point FetchContent at it, disconnected,
+  #     so a missing pin fails loudly instead of trying the network.
+  mlxToolchain = pkgs.writeText "kwaainet-mlx-toolchain.cmake" ''
+    if(CMAKE_SOURCE_DIR MATCHES "mlx-sys-[^/]+/src/mlx-c$")
+      set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "" FORCE)
+      set(FETCHCONTENT_FULLY_DISCONNECTED ON CACHE BOOL "" FORCE)
+      ${lib.concatStrings (
+        lib.mapAttrsToList (name: src: ''
+          set(_dir "''${CMAKE_BINARY_DIR}/_deps/${name}-src")
+          if(NOT EXISTS "''${_dir}")
+            file(COPY "${src}/" DESTINATION "''${_dir}")
+            execute_process(COMMAND chmod -R u+w "''${_dir}")
+          endif()
+          set(FETCHCONTENT_SOURCE_DIR_${lib.toUpper name} "''${_dir}" CACHE PATH "" FORCE)
+        '') mlxSources
+      )}
+    endif()
+  '';
+
+  # mlx's CMake probes the host with `sw_vers` and `xcrun` (SDK version,
+  # then `xcrun -sdk macosx metal` for the kernels). Both live in /usr/bin,
+  # which is not on a Nix build's PATH.
+  #
+  # The xcrun wrapper answers SDK queries (--show-sdk-*) for the Nix
+  # apple-sdk the stdenv compiles and links against (SDKROOT): mlx picks
+  # features by that version, and an Xcode SDK >= 26.2 would turn on JACCL
+  # (RDMA over Thunderbolt, unused here) whose headers the Nix SDK lacks.
+  # Tools (`metal`, `metallib`) run with SDKROOT/DEVELOPER_DIR cleared, so
+  # they come from the system Xcode: only Xcode carries the Metal compiler.
+  #
+  # mlx runs its Metal-version probe as `zsh -c "... | xcrun metal ..."`.
+  # zsh always reads /etc/zshenv, which on nix-darwin resets PATH and drops
+  # this wrapper, so the probe silently reports no Metal version. The -c
+  # script is plain POSIX sh; run it with bash, which reads no rc files.
+  # This "zsh" is on PATH for the whole MLX build: fine while mlx is the
+  # only build script that calls zsh, wrong for one that needs zsh syntax.
+  mlxHostTools = pkgs.runCommand "kwaainet-mlx-host-tools" { } ''
+    mkdir -p $out/bin
+    ln -s /usr/bin/sw_vers $out/bin/sw_vers
+    cat > $out/bin/xcrun <<'EOS'
+    #!/bin/sh
+    case " $* " in
+      *" --show-sdk-"*) ;;
+      *) unset SDKROOT DEVELOPER_DIR ;;
+    esac
+    exec /usr/bin/xcrun "$@"
+    EOS
+    chmod +x $out/bin/xcrun
+    cat > $out/bin/zsh <<EOS
+    #!/bin/sh
+    exec ${pkgs.bash}/bin/bash "\$@"
+    EOS
+    chmod +x $out/bin/zsh
+  '';
+
+  # Cargo features beyond the defaults, and the matching flags. Spelled so a
+  # CUDA-only build gets exactly the strings it always had (same drv hashes).
+  extraFeatures = lib.optional cudaFeature "cuda" ++ lib.optional mlxFeature "mlx";
+  # `--features kwaainet/<f>`, not `--features <f>`: under `--workspace`
+  # cargo needs the pkg/feature form, since not every crate has the feature.
+  depsFeatureArgs = lib.optionalString (extraFeatures != [ ]) (
+    " --features " + lib.concatMapStringsSep "," (f: "kwaainet/${f}") extraFeatures
+  );
+  binFeatureArgs = lib.optionalString (extraFeatures != [ ]) (
+    " --features " + lib.concatStringsSep "," extraFeatures
+  );
+
   commonArgs = {
     inherit src version;
     pname = "kwaainet";
 
     strictDeps = true;
 
-    nativeBuildInputs = packages.nativeBuildInputs ++ [ makeWrapper ] ++ cudaBuildInputs;
+    nativeBuildInputs =
+      packages.nativeBuildInputs
+      ++ [ makeWrapper ]
+      ++ cudaBuildInputs
+      ++ lib.optionals mlxFeature [
+        pkgs.cmake
+        pkgs.rustPlatform.bindgenHook
+        mlxHostTools
+      ];
     buildInputs = packages.buildInputs ++ cudaBuildInputs;
 
     # Runs after crane's own `mkDummySrc` stubbing (buildDepsOnly and
@@ -210,6 +337,43 @@ let
               .expect("failed to copy pre-generated p2pd.pb.rs");
       }
       BUILDRS
+    '';
+  }
+  // lib.optionalAttrs mlxFeature {
+    # mlx-sys builds mlx-c with CMake. Point it at a toolchain file that
+    # pre-seeds every FetchContent dependency from the Nix store, so the
+    # build never reaches the network. Overrides core/.cargo/config.toml's
+    # entry of the same name (an already-set env var wins over cargo [env]).
+    CMAKE_TOOLCHAIN_FILE_aarch64_apple_darwin = "${mlxToolchain}";
+
+    # mlx's Metal code uses `@available`, which compiles to calls to
+    # ___isPlatformVersionAtLeast from compiler-rt. rustc links with
+    # -nodefaultlibs, so the clang driver never adds compiler-rt; name it.
+    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS = "-C link-arg=${pkgs.stdenv.cc}/resource-root/lib/darwin/libclang_rt.osx.a";
+
+    # mlx-sys reruns its build script whenever MLX_RS_METAL_PATH changes,
+    # and core/.cargo/config.toml makes that an absolute path under the
+    # build directory, which differs between the deps and package builds
+    # when the sandbox is off. The rerun then trips over the CMake cache
+    # inherited from the deps build ("CMakeCache.txt directory ... is
+    # different"); drop that tree so it configures afresh. The deps build
+    # has none yet, so this is a no-op there.
+    preBuild = ''
+      rm -rf target/*/build/mlx-sys-*/out/build target/*/*/build/mlx-sys-*/out/build
+    '';
+
+    # Fail fast, and say why, rather than deep inside mlx-sys's CMake.
+    preConfigure = ''
+      if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+        echo "error: MLX needs the Metal compiler (xcrun -sdk macosx metal)." >&2
+        echo "  Install Xcode, then run:" >&2
+        echo "    sudo xcode-select -s /Applications/Xcode.app/Contents/Developer" >&2
+        echo "    xcodebuild -downloadComponent MetalToolchain" >&2
+        echo "  If Xcode is installed, the build is probably sandboxed:" >&2
+        echo "  MLX needs sandbox = false to reach it." >&2
+        echo "  Or build .#kwaainet-no-mlx instead." >&2
+        exit 1
+      fi
     '';
   }
   // lib.optionalAttrs (cargoTarget != null) {
@@ -360,7 +524,7 @@ let
       # `--features kwaainet/cuda`, not `--features cuda`: cargo requires the
       # pkg/feature form to target one workspace member's feature under
       # `--workspace`, since `cuda` isn't a feature of every crate being built.
-      cargoExtraArgs = if cudaFeature then "--workspace --features kwaainet/cuda" else "--workspace";
+      cargoExtraArgs = "--workspace" + depsFeatureArgs;
     }
   );
 
@@ -371,7 +535,7 @@ let
       commonArgs
       // {
         inherit pname cargoArtifacts;
-        cargoExtraArgs = if cudaFeature then "-p ${pname} --features cuda" else "-p ${pname}";
+        cargoExtraArgs = "-p ${pname}" + binFeatureArgs;
         doCheck = false; # tests run separately below
       }
       // lib.optionalAttrs cudaFeature {
@@ -486,6 +650,23 @@ in
     }
     // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
       "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUNNER" = testRunner;
+    }
+  );
+}
+// lib.optionalAttrs mlxFeature {
+  # MLX on the GPU, from the Nix-built kernels: unpacks the embedded
+  # mlx.metallib, runs an array op on Metal, and checks the macOS 14 gate.
+  # Not a flake check: it needs Xcode (see mlxFeature) and a Metal device.
+  mlxTest = craneLib.cargoTest (
+    commonArgs
+    // {
+      inherit cargoArtifacts;
+      pname = "kwaainet-mlx"; # crane appends "-test"
+      cargoTestExtraArgs = "-p kwaai-inference --features mlx -- mlx_runs_on_embedded_kernels mlx_refuses_macos_before_14";
+      preBuild = (commonArgs.preBuild or "") + ''
+        # ensure_metallib() unpacks the kernels under KWAAINET_HOME.
+        export KWAAINET_HOME="$TMPDIR/kwaainet-home"
+      '';
     }
   );
 }
