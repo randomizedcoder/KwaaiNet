@@ -13,7 +13,7 @@
         containers kwaainet-container kwaainet-all-container \
         cross cross-aarch64-gnu cross-aarch64-musl cross-x86_64-musl cross-riscv64-gnu \
         cross-containers cross-containers-aarch64-gnu cross-containers-aarch64-musl cross-containers-x86_64-musl cross-containers-riscv64-gnu \
-        check test test-containers test-cross fmt develop clean \
+        check test test-containers test-nixos test-cross fmt develop clean \
         ci-check ci-fmt ci-lint ci-test githooks
 
 all: kwaainet
@@ -82,6 +82,10 @@ test:
 
 test-containers:
 	nix run .#test-containers
+
+# NixOS module VM test (Linux: KVM; darwin: a Linux builder and apple-virt)
+test-nixos:
+	nix build .#test-nixos-module -L -o result-test-nixos
 
 test-cross:
 	nix build .#test-cross-smoke-aarch64-linux-gnu -o result-test-cross-aarch64-gnu
