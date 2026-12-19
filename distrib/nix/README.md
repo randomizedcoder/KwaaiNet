@@ -166,13 +166,17 @@ checks.kwaainet-smoke           sandboxed smoke test (--help, setup, identity)
 packages.test-nixos-module      VM test of services.kwaainet (Linux: KVM; darwin: Linux builder)
 checks.nixos-module             the same VM test, in `nix flake check` on Linux
 
-# MicroVM lifecycle tests (Linux only; <arch>: the host's, plus aarch64 and
-# riscv64 on x86_64-linux):
+# MicroVM lifecycle tests (Linux only). <arch> is the host's in packages;
+# the emulated ones (aarch64 and riscv64 on x86_64-linux) are in
+# legacyPackages, which `nix run .#...` also finds but `nix flake check`
+# leaves alone: evaluating a guest for another architecture builds part of
+# nixpkgs for it.
 packages.kwaainet-lifecycle-test-<arch>-<variant>  single-node, two-node, four-node
 packages.kwaainet-lifecycle-test-<arch>-all         one architecture's (--only VARIANT)
 packages.kwaainet-lifecycle-test-all               the host architecture's
 packages.kwaainet-microvm-<arch>-single-node       the single-node VM, to boot by hand
 packages.kwaainet-microvm-{check-host,network-setup,network-teardown}
+legacyPackages.kwaainet-{lifecycle-test,microvm}-<emulated arch>-...  the same, emulated
 
 nixosModules.default            services.kwaainet (also nixosModules.kwaainet)
 
