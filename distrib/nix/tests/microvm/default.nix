@@ -67,6 +67,9 @@ let
   };
 in
 {
+  # Emulated architectures; see lifecycle/default.nix.
+  legacyPackages = lifecycle.foreignPackages;
+
   packages = lifecycle.packages // {
     kwaainet-microvm-check-host = networkSetup.check;
     kwaainet-microvm-network-setup = networkSetup.setup;

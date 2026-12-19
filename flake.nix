@@ -190,6 +190,8 @@
         // tests.packages
         // (microvmTests.packages or { });
 
+        legacyPackages = microvmTests.legacyPackages or { };
+
         devShells.default = import ./distrib/nix/devshell.nix { inherit pkgs packages; };
 
         checks = {

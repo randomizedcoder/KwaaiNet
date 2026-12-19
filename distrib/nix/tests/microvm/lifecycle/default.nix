@@ -296,18 +296,30 @@ let
         ((failed == 0))
       '';
     };
-in
-{
-  packages =
-    lib.mapAttrs' (n: v: lib.nameValuePair "kwaainet-lifecycle-test-${n}" v) tests
-    // lib.listToAttrs (
-      map (arch: lib.nameValuePair "kwaainet-microvm-${arch}-single-node" (singleNode arch).runner) arches
-    )
-    // lib.listToAttrs (
-      map (arch: lib.nameValuePair "kwaainet-lifecycle-test-${arch}-all" (mkAll arch)) arches
+
+  # One architecture's outputs.
+  packagesFor =
+    arch:
+    lib.mapAttrs' (n: v: lib.nameValuePair "kwaainet-lifecycle-test-${n}" v) (
+      lib.filterAttrs (n: _: lib.hasPrefix "${arch}-" n) tests
     )
     // {
-      # The host's own architecture.
-      kwaainet-lifecycle-test-all = mkAll hostArch;
+      "kwaainet-microvm-${arch}-single-node" = (singleNode arch).runner;
+      "kwaainet-lifecycle-test-${arch}-all" = mkAll arch;
     };
+in
+{
+  # The host's architecture, as packages.
+  packages = packagesFor hostArch // {
+    kwaainet-lifecycle-test-all = mkAll hostArch;
+  };
+
+  # The emulated ones, as legacyPackages: `nix run` finds them there, and
+  # `nix flake check` does not evaluate them. Evaluating a guest builds its
+  # kwaainet's patched source (import from derivation) with the emulated
+  # system's packages, which on a cold store means compiling much of
+  # nixpkgs for it (pillow, matplotlib, cargo-c...) before any test runs.
+  foreignPackages = lib.concatMapAttrs (_: packagesFor) (
+    lib.genAttrs (lib.remove hostArch arches) lib.id
+  );
 }
