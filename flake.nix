@@ -150,8 +150,20 @@
           }
         ) crossTargets;
 
+        # distrib/nix/k8s: .override { image = ...; } for a registry image.
+        # Not callPackage: it would fill `resources` from nixpkgs.
+        k8sManifests = lib.makeOverridable (import ./distrib/nix/k8s) {
+          inherit lib pkgs;
+          kwaainet = cranePkgs.kwaainet;
+        };
+
         tests = import ./distrib/nix/tests {
-          inherit pkgs containers crossTests;
+          inherit
+            pkgs
+            containers
+            crossTests
+            k8sManifests
+            ;
           kwaainet = cranePkgs.kwaainet;
           nixosModule = self.nixosModules.default;
         };
@@ -187,6 +199,9 @@
         }
         // containers
         // crossPackages
+        // {
+          kwaainet-k8s-manifests = k8sManifests;
+        }
         // tests.packages
         // (microvmTests.packages or { });
 
