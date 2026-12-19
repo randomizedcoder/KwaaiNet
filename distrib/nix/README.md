@@ -120,6 +120,10 @@ outputs coexist.  Use `make -j` for parallel builds.
 | `make test` | `nix run .#test-two-node` | two-node integration test |
 | `make test-containers` | `nix run .#test-containers` | container image test suite |
 | `make test-nixos` | `nix build .#test-nixos-module -L` | NixOS module VM test (KVM, or a Mac with a Linux builder) |
+| `make test-lifecycle` | `nix run .#kwaainet-lifecycle-test-all` | microVM lifecycle tests on this host's architecture (Linux, KVM) |
+| `make test-lifecycle-all` | `nix run .#kwaainet-lifecycle-test-<arch>-all`, each arch | the same on every architecture (aarch64 and riscv64 emulated) |
+| `make network-setup` | `sudo nix run .#kwaainet-microvm-network-setup` | the TAP bridge for the two- and four-node tests |
+| `make test-everything` | — | check, test, test-containers, test-cross, test-lifecycle in turn |
 | `make fmt` | `nix fmt` | format all Nix files |
 | `make develop` | `nix develop` | enter development shell |
 | `make clean` | — | remove all result symlinks |
@@ -161,6 +165,14 @@ checks.cargoTest                workspace-wide cargo test
 checks.kwaainet-smoke           sandboxed smoke test (--help, setup, identity)
 packages.test-nixos-module      VM test of services.kwaainet (Linux: KVM; darwin: Linux builder)
 checks.nixos-module             the same VM test, in `nix flake check` on Linux
+
+# MicroVM lifecycle tests (Linux only; <arch>: the host's, plus aarch64 and
+# riscv64 on x86_64-linux):
+packages.kwaainet-lifecycle-test-<arch>-<variant>  single-node, two-node, four-node
+packages.kwaainet-lifecycle-test-<arch>-all         one architecture's (--only VARIANT)
+packages.kwaainet-lifecycle-test-all               the host architecture's
+packages.kwaainet-microvm-<arch>-single-node       the single-node VM, to boot by hand
+packages.kwaainet-microvm-{check-host,network-setup,network-teardown}
 
 nixosModules.default            services.kwaainet (also nixosModules.kwaainet)
 
@@ -606,6 +618,71 @@ aarch64-linux on Apple silicon, so it needs a Linux builder to build the guest
 hypervisor. It is not in `nix flake check` on darwin, so a Mac without a Linux
 builder can still run the checks.
 
+### MicroVM lifecycle tests
+
+```bash
+make test-lifecycle-x86_64-single-node   # or: nix run .#kwaainet-lifecycle-test-x86_64-single-node
+make network-setup                       # once, with sudo: the bridge for the next two
+make test-lifecycle-x86_64-four-node
+make test-lifecycle                      # every variant on this host's architecture
+make test-lifecycle-aarch64-all          # every variant on one architecture
+make test-lifecycle-all                  # ... and on aarch64 and riscv64
+```
+
+Each test boots NixOS microVMs ([microvm.nix](https://github.com/microvm-nix/microvm.nix))
+running `services.kwaainet`, checks them over SSH, and powers them off. The
+VMs share the host's `/nix/store` over 9p. A test prints what it checks; on a
+failure it shows the end of each VM's console and keeps the console logs.
+
+| Variant | VMs | Network | Checks |
+|---------|-----|---------|--------|
+| `single-node` | 1 | QEMU user-mode, SSH on 127.0.0.1:155x2 | the node starts with the public bootstrap peers refused, and the VM cannot reach the internet |
+| `two-node` | 2 | the TAP bridge | the node dials the bootstrap VM and the bootstrap sees it |
+| `four-node` | 4 | the TAP bridge | the same for three nodes, and each finds the other two through the DHT, having been given only the bootstrap's address |
+
+Every variant then takes one node through a restart (same identity), a
+SIGINT to its whole process group (caught, exit 0), a stop with `run/`
+deleted under the running node and a start without it, and a start from an
+empty `KWAAINET_HOME` (new identity). In the
+two- and four-node variants the node must be back in the network after each,
+and all of them must reconnect after the bootstrap restarts. At the end each
+VM stops kwaainet (the unit must end in `success`) and powers off with
+`systemctl poweroff --force`: an ordinary poweroff can stall in the guest's
+systemd once the 9p store unmount needs a retry, which is not kwaainet's doing.
+
+On x86_64 with KVM, two-node and four-node take a minute or two. Single-node
+takes about fifteen: every start spends two minutes failing to announce to
+the refused public bootstrap peers (six STORE attempts at about 20 s each)
+before it logs "node running".
+
+**No public network.** Each VM's nftables output chain refuses everything but
+loopback and the test prefix, and the bridge has no uplink: the host does no
+NAT or forwarding for it. VM A is an in-test bootstrap with a fixed test
+identity (`constants.nix`) and `announce_self: false`; the others list only A
+in `initial_peers`. The bridge is unique-local space (`fd00:c0aa:1::/64`), so
+those VMs set `only_global_ips: false`, as a sealed network would.
+
+**The bridge.** `make network-setup` (`sudo nix run
+.#kwaainet-microvm-network-setup`) creates `kwaaibr0` with `fd00:c0aa:1::1`
+and four TAP devices owned by the user who ran sudo. If `br_netfilter` is
+loaded (Docker loads it), it also sets `net.bridge.bridge-nf-call-ip{,6}tables`
+to 0 so the host's firewall does not drop frames between the VMs; that is
+host-wide and teardown leaves it. `nix run .#kwaainet-microvm-check-host` says
+what is missing; without the bridge the `-all` scripts report the two- and
+four-node tests as not run and fail. Only one two- or four-node test runs at a
+time.
+
+**Architectures.** The host's own runs under KVM. On an x86_64 host, aarch64
+and riscv64 run under QEMU's TCG emulation with the cross-compiled kwaainet,
+and take several times longer (`timeScale` in `constants.nix`). The aarch64
+guest's NixOS comes from nixpkgs' aarch64 package set, which is in the binary
+cache but needs a builder for aarch64-linux (`boot.binfmt.emulatedSystems` on
+NixOS). The riscv64 guest's NixOS is cross-compiled, which needs no such
+builder but is not cached: the first build takes hours.
+
+These are runnable scripts, not checks: they need `/dev/kvm`, and the
+bridge, so they are not part of `nix flake check`.
+
 ### Container image test
 
 ```bash
@@ -625,7 +702,7 @@ update you will encounter.
 ### Updating nixpkgs (and other flake inputs)
 
 ```bash
-# Update all flake inputs (nixpkgs, flake-utils, crane) to latest
+# Update all flake inputs (nixpkgs, flake-utils, crane, microvm) to latest
 nix flake update
 
 # Update only nixpkgs

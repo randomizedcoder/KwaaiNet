@@ -14,6 +14,7 @@
         cross cross-aarch64-gnu cross-aarch64-musl cross-x86_64-musl cross-riscv64-gnu \
         cross-containers cross-containers-aarch64-gnu cross-containers-aarch64-musl cross-containers-x86_64-musl cross-containers-riscv64-gnu \
         check test test-containers test-nixos test-cross fmt develop clean \
+        test-lifecycle test-lifecycle-all test-everything network-setup network-teardown \
         ci-check ci-fmt ci-lint ci-test githooks
 
 all: kwaainet
@@ -92,6 +93,41 @@ test-cross:
 	nix build .#test-cross-smoke-aarch64-linux-musl -o result-test-cross-aarch64-musl
 	nix build .#test-cross-smoke-x86_64-linux-musl -o result-test-cross-x86_64-musl
 	nix build .#test-cross-smoke-riscv64-linux-gnu -o result-test-cross-riscv64-gnu
+
+# MicroVM lifecycle tests (Linux). The two- and four-node variants need the
+# TAP bridge (make network-setup, once); without it they fail as not run.
+#   make test-lifecycle                      every variant, this host's architecture
+#   make test-lifecycle-all                  every variant, every architecture
+#   make test-lifecycle-aarch64-all          every variant, one architecture
+#   make test-lifecycle-aarch64-single-node  one test
+test-lifecycle:
+	nix run .#kwaainet-lifecycle-test-all
+
+test-lifecycle-all:
+	@failed=""; for a in x86_64 aarch64 riscv64; do \
+	  if ! nix eval --raw .#kwaainet-lifecycle-test-$$a-all.name >/dev/null 2>&1; then \
+	    echo "== $$a: no lifecycle tests on this host"; continue; \
+	  fi; \
+	  nix run .#kwaainet-lifecycle-test-$$a-all || failed="$$failed $$a"; \
+	done; \
+	if [ -n "$$failed" ]; then echo "lifecycle tests failed on:$$failed"; exit 1; fi
+
+test-lifecycle-%:
+	nix run .#kwaainet-lifecycle-test-$*
+
+network-setup:
+	sudo nix run .#kwaainet-microvm-network-setup
+
+network-teardown:
+	sudo nix run .#kwaainet-microvm-network-teardown
+
+# Every test in series, stopping at the first failure.
+test-everything:
+	$(MAKE) check
+	$(MAKE) test
+	$(MAKE) test-containers
+	$(MAKE) test-cross
+	$(MAKE) test-lifecycle
 
 # --- Native cargo checks (mirror CI; work without Nix) ---
 #

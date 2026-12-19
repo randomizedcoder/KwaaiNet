@@ -5,6 +5,11 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     crane.url = "github:ipetkov/crane";
+    # The microVM lifecycle tests (distrib/nix/tests/microvm). Linux only.
+    microvm = {
+      url = "github:microvm-nix/microvm.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -13,6 +18,7 @@
       nixpkgs,
       flake-utils,
       crane,
+      microvm,
     }:
     flake-utils.lib.eachDefaultSystem (
       system:
@@ -149,6 +155,21 @@
           kwaainet = cranePkgs.kwaainet;
           nixosModule = self.nixosModules.default;
         };
+
+        # MicroVM lifecycle tests (distrib/nix/tests/microvm): runnable
+        # scripts, not checks. Linux hosts only.
+        microvmTests = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+          import ./distrib/nix/tests/microvm {
+            inherit
+              pkgs
+              lib
+              nixpkgs
+              microvm
+              crossTargets
+              ;
+            kwaainet = cranePkgs.kwaainet;
+          }
+        );
       in
       {
         packages = {
@@ -166,7 +187,8 @@
         }
         // containers
         // crossPackages
-        // tests.packages;
+        // tests.packages
+        // (microvmTests.packages or { });
 
         devShells.default = import ./distrib/nix/devshell.nix { inherit pkgs packages; };
 
