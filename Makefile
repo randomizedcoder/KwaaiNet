@@ -13,7 +13,7 @@
         containers kwaainet-container kwaainet-all-container \
         cross cross-aarch64-gnu cross-aarch64-musl cross-x86_64-musl cross-riscv64-gnu \
         cross-containers cross-containers-aarch64-gnu cross-containers-aarch64-musl cross-containers-x86_64-musl cross-containers-riscv64-gnu \
-        check test test-containers test-nixos test-cross fmt develop clean \
+        check test test-containers test-nixos test-k8s test-cross k8s-manifests fmt develop clean \
         test-lifecycle test-lifecycle-all test-everything network-setup network-teardown \
         ci-check ci-fmt ci-lint ci-test githooks
 
@@ -36,6 +36,11 @@ kwaainet-container:
 
 kwaainet-all-container:
 	nix build .#kwaainet-all-container -o result-kwaainet-all-container
+
+# --- Kubernetes manifests (distrib/nix/k8s) ---
+
+k8s-manifests:
+	nix build .#kwaainet-k8s-manifests -o result-k8s-manifests
 
 # --- Cross-compilation (x86_64-linux only) ---
 
@@ -88,6 +93,10 @@ test-containers:
 test-nixos:
 	nix build .#test-nixos-module -L -o result-test-nixos
 
+# The Kubernetes manifests in a single-node k3s, in a VM (Linux, KVM)
+test-k8s:
+	nix build .#test-k8s -L -o result-test-k8s
+
 test-cross:
 	nix build .#test-cross-smoke-aarch64-linux-gnu -o result-test-cross-aarch64-gnu
 	nix build .#test-cross-smoke-aarch64-linux-musl -o result-test-cross-aarch64-musl
@@ -127,6 +136,7 @@ test-everything:
 	$(MAKE) test
 	$(MAKE) test-containers
 	$(MAKE) test-cross
+	$(MAKE) test-k8s
 	$(MAKE) test-lifecycle
 
 # --- Native cargo checks (mirror CI; work without Nix) ---
@@ -158,8 +168,9 @@ githooks:
 
 # --- Utilities ---
 
+# nixfmt reads stdin when given no files, so name them.
 fmt:
-	nix fmt
+	git ls-files -z '*.nix' | xargs -0 nix fmt --
 
 develop:
 	nix develop
@@ -176,4 +187,5 @@ clean:
 	      result-kwaainet-container-x86_64-linux-musl result-kwaainet-all-container-x86_64-linux-musl \
 	      result-kwaainet-riscv64-linux-gnu \
 	      result-kwaainet-container-riscv64-linux-gnu result-kwaainet-all-container-riscv64-linux-gnu \
-	      result-test-cross-aarch64-gnu result-test-cross-aarch64-musl result-test-cross-x86_64-musl result-test-cross-riscv64-gnu
+	      result-test-cross-aarch64-gnu result-test-cross-aarch64-musl result-test-cross-x86_64-musl result-test-cross-riscv64-gnu \
+	      result-test-nixos result-k8s-manifests result-test-k8s
