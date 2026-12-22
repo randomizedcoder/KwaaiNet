@@ -112,6 +112,12 @@ outputs coexist.  Use `make -j` for parallel builds.
 > **Note:** Container images use `dockerTools.streamLayeredImage` which is
 > Linux-only.  On macOS (Darwin), container packages are not available.
 
+### Kubernetes
+
+| Make target | Nix equivalent | Output |
+|-------------|---------------|--------|
+| `make k8s-manifests` | `nix build .#kwaainet-k8s-manifests` | `result-k8s-manifests/kwaainet.yaml` |
+
 ### Tests, checks, and utilities
 
 | Make target | Nix equivalent | Description |
@@ -120,12 +126,13 @@ outputs coexist.  Use `make -j` for parallel builds.
 | `make test` | `nix run .#test-two-node` | two-node integration test |
 | `make test-containers` | `nix run .#test-containers` | container image test suite |
 | `make test-nixos` | `nix build .#test-nixos-module -L` | NixOS module VM test (KVM, or a Mac with a Linux builder) |
+| `make test-k8s` | `nix build .#test-k8s -L` | the Kubernetes manifests in k3s, in a VM (Linux, KVM) |
 | `make test-lifecycle` | `nix run .#kwaainet-lifecycle-test-all` | microVM lifecycle tests on this host's architecture (Linux, KVM) |
 | `make test-lifecycle-all` | `nix run .#kwaainet-lifecycle-test-<arch>-all`, each arch | the same on every architecture (aarch64 and riscv64 emulated) |
 | `make network-setup` | `sudo nix run .#kwaainet-microvm-network-setup` | the TAP bridge for the two- and four-node tests |
-| `make test-everything` | — | check, test, test-containers, test-cross, test-lifecycle in turn |
-| `make fmt` | `nix fmt` | format all Nix files |
-| `make develop` | `nix develop` | enter development shell |
+| `make test-everything` | — | check, test, test-containers, test-cross, test-k8s, test-lifecycle in turn |
+| `make fmt` | `nix fmt -- <files>` | format every tracked Nix file |
+| `make develop` | `nix develop` | enter development shell; `kwaainet-help` there lists these targets |
 | `make clean` | — | remove all result symlinks |
 
 ### Nix-only targets
@@ -147,6 +154,8 @@ packages.kwaainet-container     OCI image stream script — kwaainet (Linux only
 packages.kwaainet-all-container OCI image — all binaries in one image (Linux only)
 packages.test-two-node          two-node integration test script
 packages.test-containers        container image test suite (Linux only)
+packages.kwaainet-k8s-manifests Kubernetes manifests for kwaainet-container (kwaainet.yaml)
+packages.test-k8s               the manifests in k3s, in a VM (Linux only, KVM)
 packages.kwaainet-cuda          kwaainet with --features cuda (x86_64-linux only; unfree;
                                 expects the host NVIDIA driver in /usr/lib64 — edit
                                 cudaDriverLibPath in flake.nix for other distros)
@@ -165,6 +174,7 @@ checks.cargoTest                workspace-wide cargo test
 checks.kwaainet-smoke           sandboxed smoke test (--help, setup, identity)
 packages.test-nixos-module      VM test of services.kwaainet (Linux: KVM; darwin: Linux builder)
 checks.nixos-module             the same VM test, in `nix flake check` on Linux
+checks.k8s-manifests-lint       kube-linter over the Kubernetes manifests
 
 # MicroVM lifecycle tests (Linux only). <arch> is the host's in packages;
 # the emulated ones (aarch64 and riscv64 on x86_64-linux) are in
@@ -479,6 +489,53 @@ Container images are tagged with the workspace version from `core/Cargo.toml`
 All containers include `SSL_CERT_FILE` and `TZDIR` environment variables
 pre-configured for TLS and log timestamps.
 
+## Kubernetes
+
+`kwaainet-k8s-manifests` (`distrib/nix/k8s`) is one `kwaainet.yaml` with a
+namespace, a headless Service and a StatefulSet running `kwaainet-container`.
+
+```bash
+make k8s-manifests
+kubectl apply -f result-k8s-manifests/kwaainet.yaml
+kubectl -n kwaainet logs -f kwaainet-0
+kubectl -n kwaainet exec kwaainet-0 -- kwaainet p2p info
+```
+
+- **A StatefulSet, not a Deployment.** The identity key lives in
+  `KWAAINET_HOME` (`/data`), on a volume claim per pod, so each replica keeps
+  its peer ID across restarts and reschedules. A volume shared between
+  replicas would give them all one peer ID.
+- **The pod**: an init container runs `kwaainet setup`; the node runs
+  `kwaainet run-node --port 8080 --no-gpu` in the foreground as UID 10000,
+  on a read-only root filesystem with no capabilities, `/tmp` an `emptyDir`.
+  Auto-update is off (`KWAAINET_NO_AUTO_UPDATE`): a new version is a new image.
+  The probes connect to the P2P port; the node has no HTTP endpoint.
+- **The image** defaults to `kwaainet:<version>`, the name
+  `make kwaainet-container` loads. A cluster has to be able to pull it: push
+  it to a registry and override the reference, or import it on each node.
+  Everything at the top of `distrib/nix/k8s/default.nix` can be overridden:
+
+  ```nix
+  kwaainet.packages.x86_64-linux.kwaainet-k8s-manifests.override {
+    image = "registry.example/kwaainet:0.7.7";
+    replicas = 3;
+    storageClassName = "fast";
+    extraArgs = [ "--no-gpu" "--public-name" "k8s-node" ];
+  }
+  ```
+- **Reachability.** The node joins the public network with its defaults, but
+  the headless Service is reachable only inside the cluster. For peers
+  outside it to dial in, expose the port (a `hostPort` or NodePort) and
+  announce it with `--announce-addr` in `extraArgs`. `extraArgs` is the same
+  for every replica, so that suits `replicas = 1`; more replicas would all
+  announce one address (and a `hostPort` clashes when two land on one
+  node).
+
+The manifests are built from Nix attribute sets and linted with
+kube-linter's default checks during the build (`checks.k8s-manifests-lint`).
+`make test-k8s` applies them in a single-node k3s in a VM, with the image
+imported and no network; see [Kubernetes test](#kubernetes-test).
+
 ## NixOS module
 
 `nixosModules.default` runs a node as the `kwaainet` system service. The
@@ -562,8 +619,11 @@ cd core
 cargo build
 cargo test --all
 
-# Format Nix files
-nix fmt
+# Every make target and test, from inside the shell
+kwaainet-help
+
+# Format Nix files (or: nix fmt -- FILE...)
+make fmt
 
 # Build via Makefile (preferred — uses dedicated output symlinks)
 make kwaainet
@@ -686,6 +746,25 @@ builder but is not cached: the first build takes hours.
 
 These are runnable scripts, not checks: they need `/dev/kvm`, and the
 bridge, so they are not part of `nix flake check`.
+
+### Kubernetes test
+
+```bash
+make test-k8s    # or: nix build .#test-k8s -L
+```
+
+A NixOS VM runs k3s from its airgap images, with `kwaainet-container`
+imported and no route to the internet. It applies the manifests (first with
+`--dry-run=server`), then checks that:
+
+- the pod turns Ready from an empty volume, runs as UID 10000, and writes its
+  config and identity key to the volume;
+- a pod deletion finishes well inside the 30 s grace period, so the node
+  exited on SIGTERM rather than being killed;
+- the recreated pod has the same peer ID.
+
+The k3s airgap images are a large download, so this is a package to run,
+not part of `nix flake check`.
 
 ### Container image test
 
