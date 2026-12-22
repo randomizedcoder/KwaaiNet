@@ -147,6 +147,7 @@
         tests = import ./distrib/nix/tests {
           inherit pkgs containers crossTests;
           kwaainet = cranePkgs.kwaainet;
+          nixosModule = self.nixosModules.default;
         };
       in
       {
@@ -176,5 +177,18 @@
 
         formatter = pkgs.nixfmt;
       }
-    );
+    )
+    // {
+      # services.kwaainet, with the package defaulting to this flake's build
+      # for the host's system. See distrib/nix/modules/kwaainet.nix.
+      nixosModules = {
+        kwaainet =
+          { lib, pkgs, ... }:
+          {
+            imports = [ ./distrib/nix/modules ];
+            services.kwaainet.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.kwaainet;
+          };
+        default = self.nixosModules.kwaainet;
+      };
+    };
 }

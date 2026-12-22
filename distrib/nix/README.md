@@ -116,9 +116,10 @@ outputs coexist.  Use `make -j` for parallel builds.
 
 | Make target | Nix equivalent | Description |
 |-------------|---------------|-------------|
-| `make check` | `nix flake check` | smoke test + clippy + cargo test |
+| `make check` | `nix flake check` | smoke test + clippy + cargo test (+ the NixOS VM test on Linux, needs KVM) |
 | `make test` | `nix run .#test-two-node` | two-node integration test |
 | `make test-containers` | `nix run .#test-containers` | container image test suite |
+| `make test-nixos` | `nix build .#test-nixos-module -L` | NixOS module VM test (KVM, or a Mac with a Linux builder) |
 | `make fmt` | `nix fmt` | format all Nix files |
 | `make develop` | `nix develop` | enter development shell |
 | `make clean` | — | remove all result symlinks |
@@ -158,6 +159,10 @@ devShells.default               full dev environment (Rust, protobuf, etc.)
 checks.clippy                   workspace-wide clippy (--deny warnings)
 checks.cargoTest                workspace-wide cargo test
 checks.kwaainet-smoke           sandboxed smoke test (--help, setup, identity)
+packages.test-nixos-module      VM test of services.kwaainet (Linux: KVM; darwin: Linux builder)
+checks.nixos-module             the same VM test, in `nix flake check` on Linux
+
+nixosModules.default            services.kwaainet (also nixosModules.kwaainet)
 
 formatter                       nixfmt
 ```
@@ -458,6 +463,78 @@ Container images are tagged with the workspace version from `core/Cargo.toml`
 All containers include `SSL_CERT_FILE` and `TZDIR` environment variables
 pre-configured for TLS and log timestamps.
 
+## NixOS module
+
+`nixosModules.default` runs a node as the `kwaainet` system service. The
+package defaults to this flake's `kwaainet` for the host's system.
+
+```nix
+{
+  inputs.kwaainet.url = "github:Kwaai-AI-Lab/KwaaiNet";
+
+  outputs = { nixpkgs, kwaainet, ... }: {
+    nixosConfigurations.node = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        kwaainet.nixosModules.default
+        {
+          services.kwaainet = {
+            enable = true;
+            openFirewall = true;
+            settings = {
+              port = 8080;
+              public_name = "my-node";
+            };
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `enable` | `false` | Run the node |
+| `package` | the flake's `kwaainet` | The kwaainet package |
+| `settings` | `{ port = 8080; }` | Keys written into `config.yaml` before each start; `port` must be 1024 or above (the unit has no capabilities) |
+| `extraArgs` | `[ ]` | Extra flags for `kwaainet run-node` (the flags `start` takes) |
+| `openFirewall` | `false` | Open `settings.port`: TCP, plus UDP (QUIC) unless `settings.enable_quic` is `false`. A `--port` in `extraArgs` is not opened |
+
+State lives in `/var/lib/kwaainet`, which is the node's `KWAAINET_HOME`:
+`config.yaml`, the identity key, `run/` and `logs/`. On every start the unit
+runs `kwaainet setup`, merges `settings` over `config.yaml` and parses the
+result in a scratch copy. A value the node cannot read stops the unit before
+the node starts, and leaves `config.yaml` unchanged. A misspelt key is ignored,
+as it would be in `config.yaml` itself. Keys you set in `settings` win. Keys
+you don't set keep whatever the file holds, because operators (`kwaainetctl
+config set`, with the node stopped) and the shard server's rebalancing also
+write to it, so removing a key from `settings` leaves its last value there. `initial_peers` set here
+replaces the whole list. An empty list does not mean "no peers": the node then
+falls back to the public bootstrap peers.
+
+The unit sets `KWAAINET_NO_AUTO_UPDATE=1`. To upgrade, update the flake input
+and rebuild the system. A failed node restarts after 5 s, with no start rate
+limit, since the 5 s delay already keeps a crash loop slow and systemd's
+default limit would only refuse quick manual restarts. It is sandboxed (`distrib/nix/modules/hardening.nix`):
+no capabilities, a read-only system, and nothing executable outside
+`/nix/store`. These are defaults, so a plain assignment overrides one. A CUDA
+node has to turn off `PrivateDevices` and
+`MemoryDenyWriteExecute`, and add the driver's package (for `nvidia-smi`) to
+`systemd.services.kwaainet.path`.
+
+The node's control socket is `/run/kwaainet/control.sock` (`KWAAINET_SOCKET`),
+because the default, `/tmp/kwaai-p2pd.sock`, would be in the unit's private
+`/tmp`. The module installs `kwaainetctl`, which runs the CLI as the service
+user with the module's `KWAAINET_*` variables (not anything else added to the
+unit's `environment`). Run it as root:
+
+```bash
+kwaainetctl status
+kwaainetctl p2p info
+journalctl -u kwaainet -f
+```
+
 ## Development workflow
 
 ```bash
@@ -497,6 +574,37 @@ make test    # or: nix run .#test-two-node
 Creates two isolated node environments with separate `HOME` directories,
 generates distinct identities, configures different P2P ports, starts both
 nodes, and verifies they are running.
+
+### NixOS module test
+
+```bash
+make test-nixos    # or: nix build .#test-nixos-module -L
+```
+
+Boots a VM with `services.kwaainet` enabled. It has no internet access, and its
+`initial_peers` points at a documentation address (RFC 5737). The VM drops
+packets to that address, so dials hang the way they do against a dead peer
+and the initial announce takes about a minute on every host. It checks that:
+
+- the settings reach `config.yaml`, settings win over the file, and keys they
+  don't set survive a restart
+- a stop that arrives during startup (the initial announce) stops the node at
+  once rather than ending in a SIGKILL
+- the node starts with `run/` missing, and stops and starts again when `run/`
+  is removed while it runs
+- a SIGINT to the whole process group stops the node and its storage child
+  cleanly, and after a SIGKILL (stale PID file) systemd brings it back
+- an empty `KWAAINET_HOME` gives a new config and a new identity
+- a setting the node cannot parse fails the unit before the node starts
+
+It is part of `nix flake check` on Linux, so that needs KVM there.
+
+It also runs on a Mac (`nix build .#test-nixos-module`). The VM is then
+aarch64-linux on Apple silicon, so it needs a Linux builder to build the guest
+(for example nix-darwin's `nix.linux-builder`), and the Mac's Nix has to list
+`apple-virt` in `system-features`. QEMU then runs the guest with Apple's
+hypervisor. It is not in `nix flake check` on darwin, so a Mac without a Linux
+builder can still run the checks.
 
 ### Container image test
 
