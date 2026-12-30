@@ -25,6 +25,7 @@
 
 pub mod credential;
 pub mod did;
+pub mod node_binding;
 pub mod storage;
 pub mod trust_score;
 pub mod verify;
@@ -37,4 +38,4 @@ pub use credential::{
 pub use did::{did_to_peer_id, p256_spki_to_did, peer_id_to_did, verification_method};
 pub use storage::CredentialStore;
 pub use trust_score::TrustScore;
-pub use verify::{sign_credential_bytes, verify, VerificationResult};
+pub use verify::{sign_credential_bytes, verify, verify_trusted, VerificationResult};
